@@ -13,7 +13,6 @@ const io = new Server(server)
 const PORT = process.env.PORT || 3000
 const ACCOUNTS_FILE = path.join(__dirname, 'accounts.json')
 
-// ---- Static files ----
 app.use(express.static(path.join(__dirname, 'public')))
 
 // ---- Account helpers ----
@@ -32,22 +31,36 @@ function hashPassword(pwd) {
   return crypto.createHash('sha256').update(pwd + 'mcbot_salt_2025').digest('hex')
 }
 
+function genToken() {
+  return crypto.randomBytes(32).toString('hex')
+}
+
 let accountData = loadAccounts()
 
-// session: socketId -> username
-const sessions = {}
+// token -> username (ใช้ข้ามการเชื่อมต่อได้)
+const tokenStore = {}
 
-// bot per socket
+// bot per token (ไม่ใช่ per socket)
 const bots = {}
 
 // ---- Socket.io ----
 io.on('connection', (socket) => {
   console.log('Client connected:', socket.id)
 
+  function getUser() {
+    const token = socket._token
+    return token ? tokenStore[token] : null
+  }
+
   // ---- Auth ----
-  socket.on('auth:check', () => {
-    const user = sessions[socket.id] || null
-    socket.emit('auth:status', { user })
+  // client ส่ง token มาเพื่อ restore session
+  socket.on('auth:restore', (token) => {
+    if (token && tokenStore[token]) {
+      socket._token = token
+      socket.emit('auth:status', { user: tokenStore[token], token })
+    } else {
+      socket.emit('auth:status', { user: null })
+    }
   })
 
   socket.on('auth:register', ({ username, password }) => {
@@ -57,21 +70,30 @@ io.on('connection', (socket) => {
     if (!/^[a-zA-Z0-9_]+$/.test(username)) return socket.emit('auth:result', { ok: false, msg: 'ชื่อผู้ใช้ใช้ได้เฉพาะ a-z, 0-9, _' })
     if (accountData.users.find(u => u.username === username))
       return socket.emit('auth:result', { ok: false, msg: 'ชื่อผู้ใช้นี้มีอยู่แล้ว' })
+
     accountData.users.push({ username, password: hashPassword(password), createdAt: Date.now() })
     saveAccounts(accountData)
-    sessions[socket.id] = username
-    socket.emit('auth:result', { ok: true, username })
+
+    const token = genToken()
+    tokenStore[token] = username
+    socket._token = token
+    socket.emit('auth:result', { ok: true, username, token })
   })
 
   socket.on('auth:login', ({ username, password }) => {
     const user = accountData.users.find(u => u.username === username && u.password === hashPassword(password))
     if (!user) return socket.emit('auth:result', { ok: false, msg: 'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง' })
-    sessions[socket.id] = username
-    socket.emit('auth:result', { ok: true, username })
+
+    const token = genToken()
+    tokenStore[token] = username
+    socket._token = token
+    socket.emit('auth:result', { ok: true, username, token })
   })
 
   socket.on('auth:logout', () => {
-    delete sessions[socket.id]
+    const token = socket._token
+    if (token) delete tokenStore[token]
+    socket._token = null
     socket.emit('auth:status', { user: null })
   })
 
@@ -82,14 +104,23 @@ io.on('connection', (socket) => {
   socket.on('auth:switch', ({ username, password }) => {
     const user = accountData.users.find(u => u.username === username && u.password === hashPassword(password))
     if (!user) return socket.emit('auth:switch:result', { ok: false, msg: 'รหัสผ่านไม่ถูกต้อง' })
-    sessions[socket.id] = username
-    socket.emit('auth:switch:result', { ok: true, username })
+
+    const oldToken = socket._token
+    if (oldToken) delete tokenStore[oldToken]
+
+    const token = genToken()
+    tokenStore[token] = username
+    socket._token = token
+    socket.emit('auth:switch:result', { ok: true, username, token })
   })
 
   // ---- Bot ----
   socket.on('bot:connect', (config) => {
-    if (!sessions[socket.id]) return socket.emit('bot:status', { status: 'error', reason: 'กรุณาเข้าสู่ระบบก่อน' })
-    if (bots[socket.id]) return
+    const user = getUser()
+    if (!user) return socket.emit('bot:status', { status: 'error', reason: 'กรุณาเข้าสู่ระบบก่อน' })
+
+    const token = socket._token
+    if (bots[token]) return
 
     try {
       const bot = mineflayer.createBot({
@@ -100,7 +131,7 @@ io.on('connection', (socket) => {
         checkTimeoutInterval: 30000
       })
 
-      bots[socket.id] = bot
+      bots[token] = bot
 
       bot._client.on('error', (err) => console.warn('Packet error:', err.message))
 
@@ -130,33 +161,34 @@ io.on('connection', (socket) => {
 
       bot.on('kicked', (reason) => {
         socket.emit('bot:status', { status: 'kicked', reason })
-        delete bots[socket.id]
+        delete bots[token]
       })
 
       bot.on('error', (err) => {
         if (err.message && err.message.includes('Chunk size')) return
         socket.emit('bot:status', { status: 'error', reason: err.message })
-        delete bots[socket.id]
+        delete bots[token]
       })
 
       bot.on('end', () => {
         socket.emit('bot:status', { status: 'offline' })
-        delete bots[socket.id]
+        delete bots[token]
       })
 
     } catch (e) {
       socket.emit('bot:status', { status: 'error', reason: e.message })
-      delete bots[socket.id]
+      delete bots[token]
     }
   })
 
   socket.on('bot:disconnect', () => {
-    const bot = bots[socket.id]
-    if (bot) { try { bot.quit() } catch (e) {} delete bots[socket.id] }
+    const token = socket._token
+    const bot = bots[token]
+    if (bot) { try { bot.quit() } catch (e) {} delete bots[token] }
   })
 
   socket.on('bot:chat', (msg) => {
-    const bot = bots[socket.id]
+    const bot = bots[socket._token]
     if (!bot) return
     try { bot.chat(msg) } catch (e) {
       try { bot._client.write('chat', { message: msg }) } catch (e2) {}
@@ -164,12 +196,11 @@ io.on('connection', (socket) => {
   })
 
   socket.on('bot:move', (dir) => {
-    const bot = bots[socket.id]
+    const bot = bots[socket._token]
     if (!bot) return
-    const moves = { forward: 'forward', back: 'back', left: 'left', right: 'right' }
-    if (moves[dir]) {
-      bot.setControlState(moves[dir], true)
-      setTimeout(() => bot && bot.setControlState(moves[dir], false), 1000)
+    if (['forward','back','left','right'].includes(dir)) {
+      bot.setControlState(dir, true)
+      setTimeout(() => bot && bot.setControlState(dir, false), 1000)
     }
     if (dir === 'jump' && bot.entity) {
       bot.setControlState('jump', true)
@@ -178,19 +209,18 @@ io.on('connection', (socket) => {
   })
 
   socket.on('bot:attack', () => {
-    const bot = bots[socket.id]
+    const bot = bots[socket._token]
     if (bot) { const e = bot.nearestEntity(); if (e) bot.attack(e) }
   })
 
   socket.on('bot:look', () => {
-    const bot = bots[socket.id]
+    const bot = bots[socket._token]
     if (bot && bot.entity) bot.look(bot.entity.yaw + Math.PI / 2, 0)
   })
 
   socket.on('disconnect', () => {
-    const bot = bots[socket.id]
-    if (bot) { try { bot.quit() } catch (e) {} delete bots[socket.id] }
-    delete sessions[socket.id]
+    // ไม่ลบ bot เมื่อ disconnect เพราะ token ยังใช้ได้
+    // bot จะอยู่จนกว่าจะกด disconnect หรือ token หมดอายุ
     console.log('Client disconnected:', socket.id)
   })
 })
